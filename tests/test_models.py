@@ -106,3 +106,38 @@ def test_reliability_bins():
     rows = reliability(p, y, 10)
     assert len(rows) == 10
     assert all(abs(a - b) < 0.2 for a, b, _ in rows)
+
+
+def test_tail_fit_recovers_shape_and_scale():
+    from pmbot.models.tails import TailFit, sf_unit
+
+    rng = np.random.default_rng(7)
+    n_ev, per = 400, 12
+    s = np.full(n_ev * per, 0.004)
+    x = rng.normal(0, 0.006, n_ev * per)
+    true = TailFit(df=4.0, vol_mult=1.3, n=1)
+    y = (rng.uniform(size=x.size) < true.prob_above(x, s)).astype(float)
+    fit = TailFit.fit(x, s, y, np.repeat(np.arange(n_ev), per), prior=TailFit(8.0, 1.0), l2=0.5)
+    assert fit.n == n_ev
+    assert abs(fit.vol_mult - 1.3) < 0.2
+    assert sf_unit(np.array([0.0]), 5.0)[0] == pytest.approx(0.5)
+
+
+def test_pool_bias_is_held_unless_asked():
+    rng = np.random.default_rng(8)
+    p = rng.uniform(0.1, 0.9, 4000)
+    y = (rng.uniform(size=4000) < np.clip(p - 0.15, 0.01, 1)).astype(float)  # a "downtrend": YES settles less often
+    assert Pool.fit(p, p, y).bias == 0.0
+    assert Pool.fit(p, p, y, fit_bias=True).bias < -0.2
+
+
+def test_pool_tail_weight():
+    rng = np.random.default_rng(9)
+    true = rng.uniform(0.01, 0.99, 20000)
+    y = (rng.uniform(size=true.size) < true).astype(float)
+    lo = np.log(true / (1 - true))
+    mkt = 1 / (1 + np.exp(-(lo + 0.6 * rng.standard_normal(true.size))))  # noisy market
+    # model is fine near the money, badly overconfident about tail moves
+    model_lo = np.where(np.abs(lo) > 2, 0.5 * lo, lo) + 0.3 * rng.standard_normal(true.size)
+    pool = Pool.fit(1 / (1 + np.exp(-model_lo)), mkt, y, l2=1.0)
+    assert pool.w_tail < 0  # learns to lean on the market in the tails

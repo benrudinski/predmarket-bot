@@ -13,6 +13,11 @@ basis_events = 48
 calib_min_events = 36
 calib_window_events = 500
 calib_l2 = 8.0
+tail_fit = true            # fit tail thickness + a vol multiplier to settled outcomes
+tail_prior_df = 8.0
+tail_l2 = 4.0
+tail_cut = 2.0
+fit_bias = false           # a learned bias is a bet on direction; it chased trends in testing
 prior_w_model = 0.25
 
 [strategy]
@@ -23,11 +28,11 @@ fee_rate = 0.07
 band = 0.015
 max_strikes = 20
 max_spread = 0.08
-min_price = 0.03
-max_price = 0.97
+min_price = 0.10
+max_price = 0.90
 
 [risk]
-max_event_frac = 0.05
+max_event_frac = 0.02
 max_total_frac = 0.25
 daily_loss_frac = 0.05
 max_drawdown_frac = 0.20

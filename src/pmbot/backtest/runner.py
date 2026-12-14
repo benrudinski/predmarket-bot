@@ -19,6 +19,7 @@ import numpy as np
 
 from ..config import Config
 from ..execution.paper import PaperBroker
+from ..models.tails import TailFit
 from ..models.calibration import Pool, brier, log_loss, reliability
 from ..risk import RiskManager
 from ..strategy.signal import Ladder, Pricer, decide
@@ -33,6 +34,7 @@ class Result:
     trades: list[dict]
     samples: dict[str, list]
     pool: dict
+    tails: dict
     basis: float
     halted: list[str]
     n_events: int
@@ -50,7 +52,7 @@ def run(events: list[EventData], cfg: Config, log=print) -> Result:
     pricer = Pricer(m)
     risk = RiskManager(r)
     broker = PaperBroker(cash=b.bankroll, fee_rate=s.fee_rate)
-    hist = {"p_model": [], "p_mkt": [], "y": [], "g": []}  # samples from finished events, for calibration
+    hist = {"p_model": [], "p_mkt": [], "y": [], "g": [], "x": [], "s": []}  # samples from finished events, for calibration
     S = {"p_model": [], "p_mkt": [], "p_final": [], "y": [], "oos": []}
     basis_hist: list[float] = []
     equity = [(events[0].quote_ts[0] - 60 if events else 0.0, b.bankroll)]
@@ -61,11 +63,17 @@ def run(events: list[EventData], cfg: Config, log=print) -> Result:
         if ei % b.refit_every == 0 and ei >= m.calib_min_events:
             g = np.array(hist["g"])
             keep = g >= ei - m.calib_window_events
-            pricer.pool = Pool.fit(np.array(hist["p_model"])[keep], np.array(hist["p_mkt"])[keep], np.array(hist["y"])[keep], groups=g[keep], l2=m.calib_l2, prior=pricer.prior)
+            y_h, pk_h = np.array(hist["y"])[keep], np.array(hist["p_mkt"])[keep]
+            pm_h = np.array(hist["p_model"])[keep]
+            if m.tail_fit:
+                x_h, s_h = np.array(hist["x"])[keep], np.array(hist["s"])[keep]
+                pricer.tails = TailFit.fit(x_h, s_h, y_h, g[keep], prior=TailFit(m.tail_prior_df, 1.0), l2=m.tail_l2)
+                pm_h = pricer.tails.prob_above(x_h, s_h)  # the pool sees what the refit model would have said
+            pricer.pool = Pool.fit(pm_h, pk_h, y_h, groups=g[keep], l2=m.calib_l2, prior=pricer.prior, fit_bias=m.fit_bias)
         if basis_hist:
             pricer.basis = float(np.median(basis_hist[-m.basis_events:]))
 
-        ev_samples = {"p_model": [], "p_mkt": []}
+        ev_samples = {"p_model": [], "p_mkt": [], "x": [], "s": []}
         ev_y = []
         for k, t in enumerate(ev.quote_ts[:-1]):
             tte = ev.close_ts - t
@@ -93,6 +101,8 @@ def run(events: list[EventData], cfg: Config, log=print) -> Result:
             S["oos"] += [pricer.pool.n > 0] * len(y)
             ev_samples["p_model"] += list(dec.p_model)
             ev_samples["p_mkt"] += list(dec.ladder.mid)
+            ev_samples["x"] += list(dec.x)
+            ev_samples["s"] += [dec.s] * len(dec.x)
             ev_y += list(y)
 
             for leg in dec.legs:
@@ -135,6 +145,8 @@ def run(events: list[EventData], cfg: Config, log=print) -> Result:
         hist["p_mkt"] += ev_samples["p_mkt"]
         hist["y"] += ev_y
         hist["g"] += [ei] * len(ev_y)
+        hist["x"] += ev_samples["x"]
+        hist["s"] += ev_samples["s"]
         ci = int(np.searchsorted(ev.spot_ts, ev.close_ts, side="right")) - 1
         if ev.settle_value and 0 <= ci < len(ev.spot):
             basis_hist.append(ev.settle_value / ev.spot[ci] - 1.0)
@@ -145,7 +157,8 @@ def run(events: list[EventData], cfg: Config, log=print) -> Result:
         equity=equity,
         trades=trades,
         samples=S,
-        pool={"w_model": pricer.pool.w_model, "w_market": pricer.pool.w_market, "bias": pricer.pool.bias, "n": pricer.pool.n},
+        pool={"w_model": pricer.pool.w_model, "w_market": pricer.pool.w_market, "bias": pricer.pool.bias, "w_tail": pricer.pool.w_tail, "n": pricer.pool.n},
+        tails={"df": pricer.tails.df, "vol_mult": pricer.tails.vol_mult, "n": pricer.tails.n} if pricer.tails else {},
         basis=pricer.basis,
         halted=risk.log,
         n_events=len(events),

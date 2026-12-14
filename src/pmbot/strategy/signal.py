@@ -12,6 +12,7 @@ import numpy as np
 from ..config import ModelConfig, StrategyConfig
 from ..models.calibration import Pool, monotone_decreasing
 from ..models.pricing import effective_steps, prob_above
+from ..models.tails import TailFit
 from ..models.vol import Garch11T, blended_sigma, fit_t_df, horizon_df, log_returns
 from .kelly import Leg, candidate_legs, ladder_kelly
 
@@ -46,12 +47,14 @@ class Decision:
     legs: list[Leg]
     sigma_step: float
     df: float
+    x: np.ndarray  # log(K / adjusted spot), per strike
+    s: float  # sigma * sqrt(effective steps): the return scale to settlement
 
 
 class Pricer:
     def __init__(self, mcfg: ModelConfig) -> None:
         self.m = mcfg
-        self.prior = Pool(mcfg.prior_w_model, 1.0 - mcfg.prior_w_model, 0.0)
+        self.prior = Pool(mcfg.prior_w_model, 1.0 - mcfg.prior_w_model, 0.0, 0.0, mcfg.tail_cut)
         self.pool = self.prior
         self.basis = 0.0  # settlement index / Coinbase - 1
         self._garch: Garch11T | None = None
@@ -60,6 +63,7 @@ class Pricer:
         self._df_ts = -1e18
         self._step_nu: float | None = None  # tail thickness of one-minute returns
         self._step_nu_ts = -1e18
+        self.tails: TailFit | None = None  # set once fit on settled events; overrides df and scales sigma
 
     def vol(self, closes: np.ndarray, now: float, steps: float) -> tuple[float, float]:
         """(per-minute sigma over the next `steps` minutes, tail df) from minute closes up to now."""
@@ -79,11 +83,15 @@ class Pricer:
             self._step_nu, self._step_nu_ts = max(2.5, fit_t_df(r)), now
         return blended_sigma(r, self.m.vol_halflife_min, self.m.vol_long_min, self.m.vol_mix, step_nu=self._step_nu), df
 
-    def probs(self, spot: float, strikes: np.ndarray, seconds_to_close: float, closes: np.ndarray, now: float) -> tuple[np.ndarray, float, float]:
+    def probs(self, spot: float, strikes: np.ndarray, seconds_to_close: float, closes: np.ndarray, now: float) -> tuple[np.ndarray, float, float, np.ndarray, float]:
         steps = effective_steps(seconds_to_close / 60.0, self.m.avg_window_sec / 60.0)
         sigma, df = self.vol(closes, now, steps)
+        x = np.log(np.asarray(strikes, float) / (spot * (1.0 + self.basis)))
+        s = sigma * np.sqrt(steps)
+        if self.tails is not None and self.tails.n > 0:
+            return self.tails.prob_above(x, s), sigma, self.tails.df, x, s
         p = prob_above(spot * (1.0 + self.basis), strikes, sigma, steps, df)
-        return p, sigma, df
+        return p, sigma, df, x, s
 
     def final(self, p_model: np.ndarray, p_market: np.ndarray) -> np.ndarray:
         return monotone_decreasing(self.pool(p_model, p_market))
@@ -110,8 +118,8 @@ def decide(
         return None
     keep = sorted(keep, key=lambda i: abs(ladder.strikes[i] / spot - 1))[: scfg.max_strikes]
     lad = ladder.select(sorted(keep, key=lambda i: ladder.strikes[i]))
-    p_model, sigma, df = pricer.probs(spot, lad.strikes, seconds_to_close, closes, now)
+    p_model, sigma, df, x, sc = pricer.probs(spot, lad.strikes, seconds_to_close, closes, now)
     p_final = pricer.final(p_model, lad.mid)
     legs = candidate_legs(p_final, lad.yes_ask, lad.no_ask, scfg.fee_rate, scfg.min_edge, scfg.min_price, scfg.max_price)
     sized = ladder_kelly(p_final, legs, equity, budget, scfg.kelly_frac, scfg.fee_rate, max_count) if legs and budget > 0 else []
-    return Decision(lad, p_model, p_final, sized, sigma, df)
+    return Decision(lad, p_model, p_final, sized, sigma, df, x, sc)

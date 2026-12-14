@@ -20,6 +20,11 @@ class ModelConfig:
     calib_min_events: int = 36  # before this many settled events, use the prior pool
     calib_window_events: int = 500  # most recent events used to refit
     calib_l2: float = 8.0  # shrinkage toward the prior pool, in units of events
+    tail_fit: bool = True  # fit tail thickness and a vol multiplier to settled outcomes (models/tails.py)
+    tail_prior_df: float = 8.0
+    tail_l2: float = 4.0
+    tail_cut: float = 2.0  # |logit(market)| beyond this (price < 12c or > 88c) counts as "in the tail" for the pool
+    fit_bias: bool = False  # let the pool learn a directional bias (see Pool.fit: it chases trends)
     prior_w_model: float = 0.25  # prior weight on the model; the market gets 1 - this.
     # Assume the market is mostly right until the model proves otherwise on settled events.
 
@@ -33,13 +38,13 @@ class StrategyConfig:
     band: float = 0.015  # only strikes within ±1.5% of spot
     max_strikes: int = 20
     max_spread: float = 0.08  # skip markets wider than this
-    min_price: float = 0.03
-    max_price: float = 0.97
+    min_price: float = 0.10  # skip longshots: their value hinges on tail shape, and a miss loses the whole stake
+    max_price: float = 0.90
 
 
 @dataclass
 class RiskConfig:
-    max_event_frac: float = 0.05  # max cost in one event, fraction of equity
+    max_event_frac: float = 0.02  # max cost in one event, fraction of equity (one hour is one correlated bet)
     max_total_frac: float = 0.25  # max total open cost
     daily_loss_frac: float = 0.05  # stop for the day after losing this much
     max_drawdown_frac: float = 0.20  # stop entirely past this drawdown from peak
