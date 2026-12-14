@@ -131,37 +131,51 @@ Mean return over 8 seeds of 120 events:
 
 ### Real data
 
-Two runs on KXBTCD with default settings and a $1,000 starting bankroll.
+All on KXBTCD, with a $1,000 starting bankroll.
 
-| | 3 days (Dec 11–14, 2026) | 10 days (Dec 4–14, 2026) |
-|---|---|---|
-| hourly events | 72 | 237 |
-| fills / contracts | 1 / 17 | 119 / 2,940 |
-| P&L | +$6 | **−$179 (−17.9%)** |
-| max drawdown | 0% | 21.7% (drawdown kill switch fired) |
-| out-of-sample log loss, market | 0.1423 | 0.2658 |
-| out-of-sample log loss, bot | 0.1397 | 0.2677 |
+| | first version, Dec 4–14 | fixed, Dec 4–14 | **fixed, unseen Nov 20–Dec 4** |
+|---|---|---|---|
+| hourly events | 237 | 237 | 329 |
+| fills / contracts | 119 / 2,940 | 1 / 6 | 20 / 88 |
+| P&L | −$179 (−17.9%) | +$1.47 (+0.15%) | **+$9.55 (+0.95%)** |
+| max drawdown | 21.8% (kill switch fired) | 0.0% | 0.3% |
+| out-of-sample log loss, market | 0.2658 | 0.2658 | 0.2027 |
+| out-of-sample log loss, bot | 0.2677 | 0.2667 | 0.2030 |
 
-**The bot does not beat this market.** Over 10 days its blended probability was
-slightly *worse* than the market's mid out of sample, and it lost 18%.
+Reports: `reports/kxbtcd_10d.html`, `reports/kxbtcd_10d_fixed.html`, `reports/kxbtcd_holdout.html`.
 
-Where it went wrong:
+**What went wrong in the first version.** Every 12 hours the bot refits how it
+blends its own probability with the market's. That fit included a bias term,
+and in early December it quickly learned "YES settles less often than priced",
+i.e. that bitcoin would keep falling.
 
-- 118 of the 119 fills were cheap NO contracts, about 14¢ each. These pay off
-  only if bitcoin falls well below a strike in the hour.
-- The model gave them about a 23% chance and the market about 14%. They actually
-  hit 9% of the time.
-- In other words, the fitted tails are too fat: the model overrates big moves in
-  the hour, and the market prices those tails better than it does.
-- The 3-day window simply had few of these setups.
+- Consecutive hours share a trend, so a few days of one direction looked like
+  hundreds of independent data points.
+- The bot then made 14 large, correlated bets on that trend and lost 18%.
+- Turning the bias back on reproduces the loss exactly.
+- I first blamed the tails; that was wrong. The losses were 14 correlated bets,
+  not a shape problem (t = −1.3 across hours).
 
-Fixes worth testing, on data the bot has *not* already been judged on:
+**The fix**, designed on Dec 4–14 only:
 
-- Fit the tail thickness to settlement outcomes instead of raw returns.
-- Stop buying contracts under ~20¢, where tail error dominates.
-- Let the calibration pool learn a separate weight for the tails.
+- The pool holds the bias at 0. Which way bitcoin drifts over an hour isn't
+  forecastable; `fit_bias = true` brings it back.
+- Tails are fit to how contracts actually settled (`models/tails.py`).
+- The pool has a separate model weight for contracts priced under ~12¢ or over ~88¢.
+- At most 2% of equity per hour, and only contracts priced 10–90¢.
 
-Reports: `reports/kxbtcd_3d.html`, `reports/kxbtcd_10d.html`.
+**The test.** The fixed version was then run once on Nov 20–Dec 4, data it had
+never been tuned on.
+
+- It made 20 small trades and finished up 0.95%, with a 0.3% max drawdown.
+- Its out-of-sample log loss was still a hair worse than the market's (0.2030 vs 0.2027).
+- So the gain is luck, not edge. The honest summary is that it stopped losing,
+  not that it found an edge.
+- The hourly bitcoin ladder looks efficient to this model.
+
+Ideas not yet tested: other series (`KXETHD`, the daily 5pm event), and
+features the market might underweight (order flow, funding rates, implied vol
+from options).
 
 ## Live trading
 
