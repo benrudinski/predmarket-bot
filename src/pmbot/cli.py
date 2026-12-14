@@ -110,6 +110,8 @@ def cmd_backtest(args, cfg) -> None:
     print(f"\n{title}")
     for k, v in st.items():
         if not k.startswith("reliability"):
+            if isinstance(v, list):
+                v = "[" + ", ".join(f"{x:.4f}" for x in v) + "]"
             print(f"  {k:28s} {v:.4f}" if isinstance(v, float) else f"  {k:28s} {v}")
     if res.halted:
         print("  risk halts:", *res.halted, sep="\n    ")

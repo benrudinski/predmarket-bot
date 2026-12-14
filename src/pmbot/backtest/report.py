@@ -29,7 +29,7 @@ def _svg_line(xs, ys, w=640, h=220, pad=36, color="#2b6cb0", y_fmt="{:.0f}") -> 
 
 
 def _svg_reliability(rows_by_name: dict[str, list], w=320, h=320, pad=36) -> str:
-    colors = {"market": "#999", "model": "#2b6cb0"}
+    colors = {"market": "#999", "model": "#2b6cb0", "bot": "#2b6cb0"}
     s = lambda v: pad + v * (w - 2 * pad)
     sy = lambda v: h - pad - v * (h - 2 * pad)
     parts = [f'<line x1="{s(0)}" y1="{sy(0)}" x2="{s(1)}" y2="{sy(1)}" stroke="#ccc" stroke-dasharray="4 4"/>']
@@ -45,10 +45,10 @@ def _svg_reliability(rows_by_name: dict[str, list], w=320, h=320, pad=36) -> str
 
 def write_report(res: Result, path: str | Path, title: str = "backtest", config: dict | None = None) -> Path:
     st = res.stats
-    fmt = lambda v: f"{v:.4f}" if isinstance(v, float) else str(v)
+    fmt = lambda v: f"{v:.4f}" if isinstance(v, float) else (f"[{v[0]:.4f}, {v[1]:.4f}]" if isinstance(v, list) and len(v) == 2 and all(isinstance(x, float) for x in v) else str(v))
     rows = "".join(f"<tr><td>{html.escape(k)}</td><td>{html.escape(fmt(v))}</td></tr>" for k, v in st.items() if not k.startswith("reliability"))
     eq = _svg_line([t for t, _ in res.equity], [e for _, e in res.equity], y_fmt="${:.0f}")
-    rel = _svg_reliability({"market": st.get("reliability_market", []), "model": st.get("reliability_model", [])}) if "reliability_market" in st else ""
+    rel = _svg_reliability({"market": st.get("reliability_market", []), "bot": st.get("reliability_final", [])}) if "reliability_market" in st else ""
     trades = "".join(
         f"<tr><td>{time.strftime('%m-%d %H:%M', time.gmtime(t['ts']))}</td><td>{html.escape(t['ticker'])}</td><td>{t['side']}</td><td>{t['count']}</td>"
         f"<td>{t['price']:.2f}</td><td>{t['p']:.3f}</td><td>{t['tte_min']:.0f}m</td><td>{'won' if t['won'] else 'lost'}</td><td>{t['pnl']:+.2f}</td></tr>"

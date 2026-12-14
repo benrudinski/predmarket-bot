@@ -70,6 +70,14 @@ one with its own Kelly bet would badly overbet (`strategy/kelly.py`).
 - A leg is only considered if it clears 4¢ of expected profit per contract
   after fees.
 
+**Learning while it trades.** `learn.py` holds the walk-forward refit used by
+both the backtester and the engine:
+
+- In paper or live mode, every priced quote is remembered.
+- When Kalshi publishes an hour's result, those quotes are labelled.
+- Every 12 settled hours, the tails and the blend are refit on recent hours only.
+- The state survives restarts.
+
 **5. Risk.** `risk.py` enforces:
 
 - Maximum spend per event: 5% of equity.
@@ -106,6 +114,12 @@ To keep the replay honest:
   at 250 contracts per leg per decision.
 - **Fees** are charged on every fill.
 
+Uncertainty is reported honestly by resampling whole hours, since an hour's
+strikes and trades share a single outcome:
+
+- A 90% interval for P&L.
+- An interval for how much more (or less) accurate the bot is than the market.
+
 It writes an HTML report with the equity curve, calibration (reliability)
 chart, statistics and trade list.
 
@@ -141,6 +155,8 @@ All on KXBTCD, with a $1,000 starting bankroll.
 | max drawdown | 21.8% (kill switch fired) | 0.0% | 0.3% |
 | out-of-sample log loss, market | 0.2658 | 0.2658 | 0.2027 |
 | out-of-sample log loss, bot | 0.2677 | 0.2667 | 0.2030 |
+| P&L, 90% interval (hours resampled) | −$401 to +$57 | $0 to +$4 | −$3 to +$24 |
+| bot more accurate than market in | 24% of resamples | 15% | 28% |
 
 Reports: `reports/kxbtcd_10d.html`, `reports/kxbtcd_10d_fixed.html`, `reports/kxbtcd_holdout.html`.
 
@@ -168,7 +184,8 @@ i.e. that bitcoin would keep falling.
 never been tuned on.
 
 - It made 20 small trades and finished up 0.95%, with a 0.3% max drawdown.
-- Its out-of-sample log loss was still a hair worse than the market's (0.2030 vs 0.2027).
+- Its out-of-sample log loss was still a hair worse than the market's (0.2030 vs 0.2027),
+  and when whole hours are resampled it came out more accurate in only 28% of draws.
 - So the gain is luck, not edge. The honest summary is that it stopped losing,
   not that it found an edge.
 - The hourly bitcoin ladder looks efficient to this model.

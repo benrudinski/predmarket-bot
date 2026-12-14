@@ -19,6 +19,7 @@ from .config import Config
 from .data.kalshi import KalshiPublic, Market
 from .data.spot import ASSETS, Coinbase
 from .execution.paper import PaperBroker
+from .learn import OnlineLearner
 from .risk import RiskManager
 from .strategy.signal import Ladder, Pricer, decide
 
@@ -52,6 +53,8 @@ class Engine:
                 p.load_calibration(calib)
         self.log = log
         self.journal = self.state_path.with_suffix(".decisions.jsonl")
+        # keeps learning from every hour it prices, once Kalshi publishes the result
+        self.learner = OnlineLearner(cfg.model, cfg.backtest.refit_every, self.state_path.with_suffix(".learn.json"))
 
     def settle_finished(self) -> None:
         if self.live or not self.broker.positions:
@@ -67,6 +70,11 @@ class Engine:
     def cycle(self) -> None:
         now = time.time()
         self.settle_finished()
+        if self.learner.resolve(now, self._results):
+            if self.learner.maybe_refit(self.pricers.values()):
+                p = next(iter(self.pricers.values()))
+                self.log(f"refit on {self.learner.hist.n_events} settled hours: model weight {p.pool.w_model:.2f}, market {p.pool.w_market:.2f}"
+                         + (f", tails df {p.tails.df:g} x{p.tails.vol_mult:.2f}" if p.tails else ""))
         equity = self.broker.equity() if not self.live else self.broker.balance()
         self.risk.update(equity, now)
         if self.risk.halted:
@@ -101,6 +109,7 @@ class Engine:
                 if dec is None:
                     continue
                 self._journal(now, event, spot, tte, dec)
+                self.learner.record(event, ms[0].close_ts, dec)
                 for leg in dec.legs:
                     tk = dec.ladder.tickers[leg.index]
                     if self.live:
@@ -112,6 +121,10 @@ class Engine:
                             self.log(f"paper fill {tk} {f.side} x{f.count} @ {f.price:.2f} fee {f.fee:.2f}  (p={dec.p_final[leg.index]:.3f}, edge {leg.edge:+.3f})")
         if not self.live:
             self.broker.save(self.state_path)
+        self.learner.save()
+
+    def _results(self, event: str) -> dict[str, str]:
+        return {m.ticker: m.result for m in self.kalshi.markets(event=event) if m.result in ("yes", "no")}
 
     def _journal(self, now, event, spot, tte, dec) -> None:
         row = {

@@ -19,7 +19,7 @@ import numpy as np
 
 from ..config import Config
 from ..execution.paper import PaperBroker
-from ..models.tails import TailFit
+from ..learn import History, refit
 from ..models.calibration import Pool, brier, log_loss, reliability
 from ..risk import RiskManager
 from ..strategy.signal import Ladder, Pricer, decide
@@ -53,24 +53,16 @@ def run(events: list[EventData], cfg: Config, log=print) -> Result:
     pricer = Pricer(m)
     risk = RiskManager(r)
     broker = PaperBroker(cash=b.bankroll, fee_rate=s.fee_rate)
-    hist = {"p_model": [], "p_mkt": [], "y": [], "g": [], "x": [], "s": []}  # samples from finished events, for calibration
-    S = {"p_model": [], "p_mkt": [], "p_final": [], "y": [], "oos": []}
+    hist = History()  # settled samples, for walk-forward calibration
+    S = {"p_model": [], "p_mkt": [], "p_final": [], "y": [], "oos": [], "g": []}
     basis_hist: list[float] = []
     equity = [(events[0].quote_ts[0] - 60 if events else 0.0, b.bankroll)]
     trades: list[dict] = []
     n_dec = 0
 
     for ei, ev in enumerate(events):
-        if ei % b.refit_every == 0 and ei >= m.calib_min_events:
-            g = np.array(hist["g"])
-            keep = g >= ei - m.calib_window_events
-            y_h, pk_h = np.array(hist["y"])[keep], np.array(hist["p_mkt"])[keep]
-            pm_h = np.array(hist["p_model"])[keep]
-            if m.tail_fit:
-                x_h, s_h = np.array(hist["x"])[keep], np.array(hist["s"])[keep]
-                pricer.tails = TailFit.fit(x_h, s_h, y_h, g[keep], prior=TailFit(m.tail_prior_df, 1.0), l2=m.tail_l2)
-                pm_h = pricer.tails.prob_above(x_h, s_h)  # the pool sees what the refit model would have said
-            pricer.pool = Pool.fit(pm_h, pk_h, y_h, groups=g[keep], l2=m.calib_l2, prior=pricer.prior, fit_bias=m.fit_bias)
+        if ei % b.refit_every == 0:
+            refit(pricer, hist, m)
         if basis_hist:
             pricer.basis = float(np.median(basis_hist[-m.basis_events:]))
 
@@ -100,6 +92,7 @@ def run(events: list[EventData], cfg: Config, log=print) -> Result:
             S["p_final"] += list(dec.p_final)
             S["y"] += list(y)
             S["oos"] += [pricer.pool.n > 0] * len(y)
+            S["g"] += [ei] * len(y)
             ev_samples["p_model"] += list(dec.p_model)
             ev_samples["p_mkt"] += list(dec.ladder.mid)
             ev_samples["x"] += list(dec.x)
@@ -142,12 +135,7 @@ def run(events: list[EventData], cfg: Config, log=print) -> Result:
         equity.append((ev.close_ts, broker.equity()))
         risk.update(broker.equity(), ev.close_ts)
 
-        hist["p_model"] += ev_samples["p_model"]
-        hist["p_mkt"] += ev_samples["p_mkt"]
-        hist["y"] += ev_y
-        hist["g"] += [ei] * len(ev_y)
-        hist["x"] += ev_samples["x"]
-        hist["s"] += ev_samples["s"]
+        hist.add_event(ev_samples["x"], ev_samples["s"], ev_samples["p_model"], ev_samples["p_mkt"], ev_y)
         ci = int(np.searchsorted(ev.spot_ts, ev.close_ts, side="right")) - 1
         if ev.settle_value and 0 <= ci < len(ev.spot):
             basis_hist.append(ev.settle_value / ev.spot[ci] - 1.0)
@@ -197,6 +185,8 @@ def summarize(res: Result) -> dict:
         st["avg_edge_at_entry"] = float(np.average([t["edge"] for t in tr], weights=[t["count"] for t in tr]))
         st["realized_per_contract"] = float(sum(t["pnl"] for t in tr) / max(1, st["contracts"]))
         st["roi_on_staked"] = float(sum(t["pnl"] for t in tr) / max(1e-9, st["staked"]))
+    if len(eq) > 10:
+        st.update(bootstrap_pnl(np.diff(eq)))
     if len(ts) > 2:
         days = np.floor(ts / 86400)
         daily = [eq[days == d][-1] for d in np.unique(days)]
@@ -215,6 +205,36 @@ def summarize(res: Result) -> dict:
             st["oos_samples"] = int(oos.sum())
             st["oos_logloss_market"] = log_loss(np.array(S["p_mkt"])[oos], y[oos])
             st["oos_logloss_final"] = log_loss(np.array(S["p_final"])[oos], y[oos])
+            st.update(bootstrap_logloss(np.array(S["p_final"])[oos], np.array(S["p_mkt"])[oos], y[oos], np.array(S["g"])[oos]))
         st["reliability_market"] = reliability(np.array(S["p_mkt"]), y)
+        st["reliability_final"] = reliability(np.array(S["p_final"]), y)
         st["reliability_model"] = reliability(np.array(S["p_model"]), y)
     return st
+
+
+def _ci(draws: np.ndarray, level: float = 0.9) -> list[float]:
+    a = (1 - level) / 2
+    return [float(np.quantile(draws, a)), float(np.quantile(draws, 1 - a))]
+
+
+def bootstrap_pnl(per_event: np.ndarray, n: int = 2000, seed: int = 0) -> dict:
+    """90% interval for total P&L, resampling whole hours (an hour's trades share one outcome)."""
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, len(per_event), (n, len(per_event)))
+    draws = per_event[idx].sum(axis=1)
+    return {"pnl_ci90": _ci(draws), "pnl_prob_positive": float(np.mean(draws > 0))}
+
+
+def bootstrap_logloss(p_bot, p_mkt, y, groups, n: int = 2000, seed: int = 0) -> dict:
+    """Bot minus market log loss per sample (negative = bot more accurate), with a 90% interval
+    from resampling whole hours. If the interval spans 0 the bot is not measurably better."""
+    eps = 1e-6
+    ll = lambda p: -(y * np.log(np.clip(p, eps, 1 - eps)) + (1 - y) * np.log(np.clip(1 - p, eps, 1 - eps)))  # noqa: E731
+    d = ll(np.asarray(p_bot)) - ll(np.asarray(p_mkt))
+    _, inv = np.unique(groups, return_inverse=True)
+    sums = np.bincount(inv, weights=d)
+    cnts = np.bincount(inv).astype(float)
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, len(sums), (n, len(sums)))
+    draws = sums[idx].sum(axis=1) / cnts[idx].sum(axis=1)
+    return {"oos_logloss_diff": float(d.mean()), "oos_logloss_diff_ci90": _ci(draws), "oos_prob_bot_better": float(np.mean(draws < 0))}

@@ -113,3 +113,31 @@ def test_calibration_round_trip():
     b = Pricer(Config().model)
     b.load_calibration(json.loads(json.dumps(a.calibration())))
     assert b.pool == a.pool and b.tails == a.tails and b.basis == a.basis
+
+
+def test_online_learner_labels_refits_and_persists(tmp_path):
+    from types import SimpleNamespace
+
+    from pmbot.learn import OnlineLearner
+    from pmbot.strategy.signal import Ladder, Pricer
+
+    cfg = Config().model
+    cfg.calib_min_events = 5
+    rng = np.random.default_rng(3)
+    learner = OnlineLearner(cfg, refit_every=3, path=tmp_path / "l.json")
+    pricer = Pricer(cfg)
+    results = {}
+    for e in range(8):
+        strikes = np.array([99.0, 100.0, 101.0])
+        lad = Ladder([f"E{e}-{k}" for k in range(3)], strikes, np.array([0.7, 0.45, 0.2]), np.array([0.72, 0.47, 0.22]))
+        dec = SimpleNamespace(ladder=lad, x=np.log(strikes / 100), s=0.01, p_model=np.array([0.8, 0.5, 0.2]))
+        learner.record(f"E{e}", close_ts=e * 3600.0, dec=dec)
+        settle = 100 + rng.normal()
+        results[f"E{e}"] = {t: ("yes" if settle > k else "no") for t, k in zip(lad.tickers, strikes)}
+    assert learner.resolve(now=3600.0 * 2.5, results_for=lambda ev: results[ev]) == 3  # only finished hours
+    assert not learner.maybe_refit([pricer])  # 3 < calib_min_events
+    assert learner.resolve(now=1e9, results_for=lambda ev: results[ev]) == 5
+    assert learner.maybe_refit([pricer]) and pricer.pool.n == 8 and pricer.tails is not None
+    learner.save()
+    again = OnlineLearner(cfg, refit_every=3, path=tmp_path / "l.json")
+    assert again.hist.n_events == 8 and not again.pending
