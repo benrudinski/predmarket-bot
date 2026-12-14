@@ -33,7 +33,7 @@ def open_ladders(kalshi: KalshiPublic, series: str, now: float, max_tte: float) 
 
 
 class Engine:
-    def __init__(self, cfg: Config, state_path: str | Path = "paper_state.json", broker=None, log: Callable[[str], None] = print) -> None:
+    def __init__(self, cfg: Config, state_path: str | Path = "paper_state.json", broker=None, log: Callable[[str], None] = print, calib: dict | None = None) -> None:
         self.cfg = cfg
         self.kalshi = KalshiPublic()
         self.coinbase = Coinbase(self.kalshi.http)
@@ -47,6 +47,9 @@ class Engine:
         self.live = not isinstance(self.broker, PaperBroker)
         self.risk = RiskManager(cfg.risk)
         self.pricers = {s: Pricer(cfg.model) for s in cfg.strategy.series}
+        for p in self.pricers.values():
+            if calib:
+                p.load_calibration(calib)
         self.log = log
         self.journal = self.state_path.with_suffix(".decisions.jsonl")
 

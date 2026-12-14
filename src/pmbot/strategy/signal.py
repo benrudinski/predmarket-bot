@@ -93,6 +93,21 @@ class Pricer:
         p = prob_above(spot * (1.0 + self.basis), strikes, sigma, steps, df)
         return p, sigma, df, x, s
 
+    def calibration(self) -> dict:
+        """What the pricer has learned from settled events, as plain JSON."""
+        from dataclasses import asdict
+
+        return {
+            "pool": asdict(self.pool),
+            "tails": asdict(self.tails) if self.tails else None,
+            "basis": self.basis,
+        }
+
+    def load_calibration(self, d: dict) -> None:
+        self.pool = Pool(**d["pool"])
+        self.tails = TailFit(**d["tails"]) if d.get("tails") else None
+        self.basis = float(d.get("basis", 0.0))
+
     def final(self, p_model: np.ndarray, p_market: np.ndarray) -> np.ndarray:
         return monotone_decreasing(self.pool(p_model, p_market))
 

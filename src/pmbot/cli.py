@@ -14,6 +14,15 @@ import numpy as np
 from .config import load_config
 
 
+def _calib(args) -> dict | None:
+    if not getattr(args, "calib", None):
+        return None
+    d = json.load(open(args.calib))
+    print(f"using calibration from {args.calib}: model weight {d['pool']['w_model']:.2f}, market {d['pool']['w_market']:.2f}"
+          + (f", tails df {d['tails']['df']:g} x{d['tails']['vol_mult']:.2f} vol" if d.get("tails") else ""))
+    return d
+
+
 def cmd_scan(args, cfg) -> None:
     """Price the open ladder right now and print model vs market. Read-only."""
     from .data.kalshi import KalshiPublic
@@ -24,6 +33,7 @@ def cmd_scan(args, cfg) -> None:
     k = KalshiPublic()
     cb = Coinbase(k.http)
     now = time.time()
+    calib = _calib(args)
     for series in cfg.strategy.series:
         spot, age = cb.spot(ASSETS[series])
         _, closes = cb.candles(ASSETS[series], now - (cfg.model.lookback_min + 5) * 60, now)
@@ -35,7 +45,10 @@ def cmd_scan(args, cfg) -> None:
         event, ms = min(ladders.items(), key=lambda kv: kv[1][0].close_ts)
         tte = ms[0].close_ts - now
         lad = Ladder([m.ticker for m in ms], np.array([m.floor for m in ms]), np.array([m.yes_bid for m in ms]), np.array([m.yes_ask for m in ms]))
-        dec = decide(Pricer(cfg.model), cfg.strategy, lad, spot, closes, tte, now, 1000.0, 50.0, 100)
+        pricer = Pricer(cfg.model)
+        if calib:
+            pricer.load_calibration(calib)
+        dec = decide(pricer, cfg.strategy, lad, spot, closes, tte, now, 1000.0, 50.0, 100)
         print(f"\n{event}  spot {spot:,.2f} ({age:.0f}s old)  closes in {tte / 60:.1f} min")
         if dec is None:
             print("  no strikes with usable quotes near the money")
@@ -53,7 +66,7 @@ def cmd_scan(args, cfg) -> None:
 def cmd_paper(args, cfg) -> None:
     from .engine import Engine
 
-    Engine(cfg, state_path=args.state).run(interval=args.interval, cycles=args.cycles)
+    Engine(cfg, state_path=args.state, calib=_calib(args)).run(interval=args.interval, cycles=args.cycles)
 
 
 def cmd_live(args, cfg) -> None:
@@ -68,7 +81,7 @@ def cmd_live(args, cfg) -> None:
     key_path = os.environ.get("KALSHI_KEY_PATH")
     if not key_id or not key_path:
         sys.exit("set KALSHI_KEY_ID and KALSHI_KEY_PATH")
-    Engine(cfg, state_path=args.state, broker=KalshiLive(key_id, key_path)).run(interval=args.interval, cycles=args.cycles)
+    Engine(cfg, state_path=args.state, broker=KalshiLive(key_id, key_path), calib=_calib(args)).run(interval=args.interval, cycles=args.cycles)
 
 
 def cmd_backtest(args, cfg) -> None:
@@ -102,6 +115,10 @@ def cmd_backtest(args, cfg) -> None:
         print("  risk halts:", *res.halted, sep="\n    ")
     out = write_report(res, args.report, title, asdict(cfg))
     print(f"\nreport: {out}")
+    if args.save_calib:
+        with open(args.save_calib, "w") as f:
+            json.dump(res.calibration, f, indent=1)
+        print(f"calibration: {args.save_calib}  (use with --calib in scan/paper/live)")
     if args.json:
         with open(args.json, "w") as f:
             json.dump(res.to_dict(), f, default=float)
@@ -114,12 +131,14 @@ def main(argv=None) -> None:
 
     s = sub.add_parser("scan", help="price the next event's ladder now (read-only)")
     s.add_argument("--horizon", type=float, default=70, help="minutes ahead to look for events")
+    s.add_argument("--calib", help="calibration JSON saved by `backtest --save-calib`")
 
     for name in ("paper", "live"):
         p = sub.add_parser(name, help="paper trade against live order books" if name == "paper" else "trade real money (needs keys and two opt-ins)")
         p.add_argument("--state", default="paper_state.json" if name == "paper" else "live_state.json")
         p.add_argument("--interval", type=float, default=30)
         p.add_argument("--cycles", type=int, default=None)
+        p.add_argument("--calib", help="calibration JSON saved by `backtest --save-calib`")
         if name == "live":
             p.add_argument("--i-accept-real-money-risk", action="store_true")
 
@@ -133,6 +152,7 @@ def main(argv=None) -> None:
     b.add_argument("--noise", type=float, default=0.15)
     b.add_argument("--report", default="reports/backtest.html")
     b.add_argument("--json")
+    b.add_argument("--save-calib", help="write the fitted pool, tails and basis here")
 
     args = ap.parse_args(argv)
     cfg = load_config(args.config)

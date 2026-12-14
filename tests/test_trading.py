@@ -1,3 +1,4 @@
+import json
 import numpy as np
 import pytest
 
@@ -98,3 +99,17 @@ def test_config_overrides(tmp_path):
     f.write_text("[strategy]\nnope = 1\n")
     with pytest.raises(KeyError):
         load_config(f)
+
+
+def test_calibration_round_trip():
+    from pmbot.models.calibration import Pool
+    from pmbot.models.tails import TailFit
+    from pmbot.strategy.signal import Pricer
+
+    a = Pricer(Config().model)
+    a.pool = Pool(0.3, 0.7, 0.0, -0.2, 2.0, n=50)
+    a.tails = TailFit(5.0, 0.9, n=50)
+    a.basis = 1e-4
+    b = Pricer(Config().model)
+    b.load_calibration(json.loads(json.dumps(a.calibration())))
+    assert b.pool == a.pool and b.tails == a.tails and b.basis == a.basis

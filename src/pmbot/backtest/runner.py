@@ -35,6 +35,7 @@ class Result:
     samples: dict[str, list]
     pool: dict
     tails: dict
+    calibration: dict
     basis: float
     halted: list[str]
     n_events: int
@@ -158,6 +159,7 @@ def run(events: list[EventData], cfg: Config, log=print) -> Result:
         trades=trades,
         samples=S,
         pool={"w_model": pricer.pool.w_model, "w_market": pricer.pool.w_market, "bias": pricer.pool.bias, "w_tail": pricer.pool.w_tail, "n": pricer.pool.n},
+        calibration=pricer.calibration(),
         tails={"df": pricer.tails.df, "vol_mult": pricer.tails.vol_mult, "n": pricer.tails.n} if pricer.tails else {},
         basis=pricer.basis,
         halted=risk.log,

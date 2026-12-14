@@ -14,6 +14,10 @@ pmbot scan                     # price the next event right now (read-only)
 pmbot backtest --days 3        # replay the last 3 days of settled markets
 pmbot backtest --synthetic     # replay fake markets where the truth is known
 pmbot paper                    # paper trade against live order books
+
+# carry what the backtest learned (blend weights, tails, basis) into trading:
+pmbot backtest --days 14 --save-calib calib.json
+pmbot paper --calib calib.json
 ```
 
 ## How it works
