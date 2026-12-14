@@ -127,23 +127,37 @@ Mean return over 8 seeds of 120 events:
 
 ### Real data
 
-KXBTCD, 72 hourly events from Dec 11 to Dec 14, 2026, $1,000 starting bankroll,
-default settings (`reports/kxbtcd_3d.html`):
+Two runs on KXBTCD with default settings and a $1,000 starting bankroll.
 
-| | |
-|---|---|
-| decisions | 720 (every 5 min, 55 to 3 min before close) |
-| trades | 1 fill, 17 contracts |
-| P&L | +$6.34 |
-| log loss, market mid | 0.1423 (out of sample) |
-| log loss, bot | 0.1397 (out of sample) |
+| | 3 days (Dec 11–14, 2026) | 10 days (Dec 4–14, 2026) |
+|---|---|---|
+| hourly events | 72 | 237 |
+| fills / contracts | 1 / 17 | 119 / 2,940 |
+| P&L | +$6 | **−$179 (−17.9%)** |
+| max drawdown | 0% | 21.7% (drawdown kill switch fired) |
+| out-of-sample log loss, market | 0.1423 | 0.2658 |
+| out-of-sample log loss, bot | 0.1397 | 0.2677 |
 
-The honest reading: the hourly bitcoin ladder is close to efficient. Out of
-sample, the bot's blended probability scored slightly better than the market's
-own mid. That is not enough to pay the spread plus fees on most strikes, so the
-bot correctly sat out almost every hour. One trade is not evidence of anything.
-Longer windows and other series (`--days 30`, `series = ["KXETHD"]`) are the
-next thing to look at.
+**The bot does not beat this market.** Over 10 days its blended probability was
+slightly *worse* than the market's mid out of sample, and it lost 18%.
+
+Where it went wrong:
+
+- 118 of the 119 fills were cheap NO contracts, about 14¢ each. These pay off
+  only if bitcoin falls well below a strike in the hour.
+- The model gave them about a 23% chance and the market about 14%. They actually
+  hit 9% of the time.
+- In other words, the fitted tails are too fat: the model overrates big moves in
+  the hour, and the market prices those tails better than it does.
+- The 3-day window simply had few of these setups.
+
+Fixes worth testing, on data the bot has *not* already been judged on:
+
+- Fit the tail thickness to settlement outcomes instead of raw returns.
+- Stop buying contracts under ~20¢, where tail error dominates.
+- Let the calibration pool learn a separate weight for the tails.
+
+Reports: `reports/kxbtcd_3d.html`, `reports/kxbtcd_10d.html`.
 
 ## Live trading
 
