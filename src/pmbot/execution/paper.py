@@ -42,8 +42,10 @@ class PaperBroker:
     fills: list[Fill] = field(default_factory=list)
     settled: list[dict] = field(default_factory=list)
 
-    def buy(self, ts: float, ticker: str, event: str, side: str, count: int, limit: float, asks: list[tuple[float, float]]) -> list[Fill]:
-        """Buy up to `count` contracts at prices <= limit, consuming the ask levels in order."""
+    def buy(self, ts: float, ticker: str, event: str, side: str, count: int, limit: float, asks: list[tuple[float, float]], fee_rate: float | None = None) -> list[Fill]:
+        """Buy up to `count` contracts at prices <= limit, consuming the ask levels in order.
+        A resting bid that gets hit is a buy of one level at its own price with the maker fee_rate."""
+        rate = self.fee_rate if fee_rate is None else fee_rate
         out = []
         left = count
         for price, size in asks:
@@ -52,13 +54,13 @@ class PaperBroker:
             n = int(min(left, size))
             if n <= 0:
                 continue
-            fee = taker_fee(price, n, self.fee_rate)
+            fee = taker_fee(price, n, rate)
             cost = n * price + fee
             if cost > self.cash:
-                n = int((self.cash - 0.01) // (price * (1 + self.fee_rate)))
+                n = int((self.cash - 0.01) // (price * (1 + rate)))
                 if n <= 0:
                     break
-                fee = taker_fee(price, n, self.fee_rate)
+                fee = taker_fee(price, n, rate)
                 cost = n * price + fee
             self.cash -= cost
             pos = self.positions.setdefault(f"{ticker}:{side}", Position(ticker, event, side))

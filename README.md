@@ -18,6 +18,9 @@ pmbot paper                    # paper trade against live order books
 # carry what the backtest learned (blend weights, tails, basis) into trading:
 pmbot backtest --days 14 --save-calib calib.json
 pmbot paper --calib calib.json
+
+pmbot backtest --mode maker    # rest bids inside the spread instead of taking the ask
+pmbot backtest --no-gate       # trade even before the bot has beaten the market
 ```
 
 ## How it works
@@ -78,7 +81,17 @@ both the backtester and the engine:
 - Every 12 settled hours, the tails and the blend are refit on recent hours only.
 - The state survives restarts.
 
-**5. Risk.** `risk.py` enforces:
+**5. Edge gate.** The bot doesn't risk money until it has shown it's more
+accurate than the market on hours it hadn't been fit on (`learn.EdgeGate`).
+
+- Each settled hour gives one number: the bot's log loss minus the market's,
+  averaged over that hour's strikes, so correlated strikes count once.
+- The gate opens when a one-sided t-test over the last 96 such hours puts
+  P(bot better) at 90% or more, with at least 24 hours scored.
+- It closes again as soon as the record slips. While it's closed the bot keeps
+  pricing and learning, and places nothing.
+
+**6. Risk.** `risk.py` enforces:
 
 - Maximum spend per event: 5% of equity.
 - Maximum open exposure: 25% of equity.
@@ -87,10 +100,21 @@ both the backtester and the engine:
 - No trading in the last 3 minutes before close.
 - No trading on a stale spot price.
 
-**6. Execution.** `execution/paper.py` walks the live order book level by level
+**7. Execution.** `execution/paper.py` walks the live order book level by level
 and charges the real taker fee, `ceil(0.07 · C · P · (1−P))`.
 `execution/kalshi_live.py` signs requests with RSA-PSS and only sends
 immediate-or-cancel limit orders.
+
+**Maker mode** (`mode = "maker"`, backtest and paper only) rests a bid instead of
+taking the ask:
+
+- The bid goes a cent above the best bid when the spread allows, or joins it.
+- Edge is measured at that price, after the 1.75% maker fee.
+- In the backtest a bid fills only if the market's ask comes down to it before
+  the next decision. If the bid only joined the queue, the ask has to go a cent
+  through it.
+- That keeps the real problem in the simulation: a resting bid gets hit when the
+  price is moving against it.
 
 ## Backtest
 
@@ -190,6 +214,44 @@ never been tuned on.
   not that it found an edge.
 - The hourly bitcoin ladder looks efficient to this model.
 
+### Maker mode and the edge gate (Dec 23)
+
+Taking the ask pays the spread plus a 7% fee, so the obvious next try was to
+earn the spread instead: rest bids and let others sell to the bot. Both real
+windows, $1,000 start:
+
+| | Dec 4–14 | Nov 20–Dec 4 |
+|---|---|---|
+| maker, bids re-quoted every 5 min, no gate | −20.0% (kill switch) | −18.5% (kill switch) |
+| maker, re-quoted every minute, no gate | −19.3% | −19.2% |
+| maker, every minute, 4¢ edge, no gate | −8.6% | −10.8% |
+| maker, every minute, gate at 75% | 0% (never opened) | −8.4% (open 35 h) |
+| maker or taker, gate at 90% (default) | 0% (never opened) | 0% (never opened) |
+| taker, no gate (previous default) | +0.15% | +0.95% |
+
+**Maker mode loses on real data.**
+
+- 35–70% of its bids filled, and they filled because the price was moving
+  through them.
+- The bot's probability is no better than the market's (see above), so a bid
+  that looks 2¢ under fair value is really a bid that the market knows is stale.
+- Re-quoting every minute didn't fix it, and neither did asking for more edge.
+
+On synthetic markets with a real longshot bias, the same mode made +7.8% (8
+seeds), so the code works. There's just nothing to earn here.
+
+**The gate is the useful part.**
+
+- At 90% it never opened on either real window, which is the right call for a
+  model that isn't measurably better than the market.
+- On synthetic markets it still lets the bot trade when there is an edge (+3.5%
+  taker, worst seed −0.5%), and keeps it out when there isn't (0 contracts).
+- At 75% it opened on a 35-hour lucky streak in November and lost 8%, which is
+  why the default is 90%.
+
+So the default bot now prices, learns and waits, and only bets once it has
+earned it.
+
 Ideas not yet tested: other series (`KXETHD`, the daily 5pm event), and
 features the market might underweight (order flow, funding rates, implied vol
 from options).
@@ -221,10 +283,10 @@ a TOML file (`pmbot -c config.toml ...`); see `config.example.toml`.
 src/pmbot/
   data/        kalshi.py (markets, books, candles)   spot.py (Coinbase)
   models/      vol.py   pricing.py   calibration.py
-  strategy/    fees.py  kelly.py     signal.py (shared by backtest and live)
+  strategy/    fees.py  kelly.py (taker + maker legs)  signal.py (shared by backtest and live)
   execution/   paper.py kalshi_live.py
   backtest/    dataset.py runner.py  sim.py  report.py
-  risk.py  engine.py  config.py  cli.py
+  learn.py (walk-forward refit, edge gate)  risk.py  engine.py  config.py  cli.py
 ```
 
 Not investment advice. Prediction markets can and do take your money.

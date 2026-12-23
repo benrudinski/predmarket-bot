@@ -75,6 +75,8 @@ def cmd_live(args, cfg) -> None:
 
     if not args.i_accept_real_money_risk:
         sys.exit("live trading needs --i-accept-real-money-risk (and PMBOT_LIVE set); see README")
+    if cfg.strategy.mode != "taker":
+        sys.exit("maker mode is backtest/paper only")
     if os.environ.get("PMBOT_LIVE") != CONFIRM:
         sys.exit(f"set PMBOT_LIVE={CONFIRM} to enable live trading")
     key_id = os.environ.get("KALSHI_KEY_ID")
@@ -155,9 +157,16 @@ def main(argv=None) -> None:
     b.add_argument("--report", default="reports/backtest.html")
     b.add_argument("--json")
     b.add_argument("--save-calib", help="write the fitted pool, tails and basis here")
+    for p in (b, sub.choices["paper"], sub.choices["scan"]):
+        p.add_argument("--mode", choices=["taker", "maker"], help="override strategy.mode")
+        p.add_argument("--no-gate", action="store_true", help="trade even while the edge gate is closed")
 
     args = ap.parse_args(argv)
     cfg = load_config(args.config)
+    if getattr(args, "mode", None):
+        cfg.strategy.mode = args.mode
+    if getattr(args, "no_gate", False):
+        cfg.strategy.edge_gate = False
     {"scan": cmd_scan, "paper": cmd_paper, "live": cmd_live, "backtest": cmd_backtest}[args.cmd](args, cfg)
 
 

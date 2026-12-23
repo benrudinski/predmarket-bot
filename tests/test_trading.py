@@ -141,3 +141,79 @@ def test_online_learner_labels_refits_and_persists(tmp_path):
     learner.save()
     again = OnlineLearner(cfg, refit_every=3, path=tmp_path / "l.json")
     assert again.hist.n_events == 8 and not again.pending
+
+
+def test_maker_legs_improve_or_join_the_bid():
+    from pmbot.strategy.kelly import maker_legs
+
+    p = np.array([0.60, 0.20, 0.50])
+    bid = np.array([0.50, 0.30, 0.49])
+    ask = np.array([0.55, 0.34, 0.50])
+    legs = {(l.index, l.side): l for l in maker_legs(p, bid, ask, 0.0175, 0.02)}
+    assert legs[(0, "yes")].price == 0.51 and legs[(0, "yes")].improved  # wide spread: a cent above the bid
+    assert legs[(1, "no")].price == 0.67 and legs[(1, "no")].improved  # NO bid = 1 - YES ask = 0.66
+    assert (2, "yes") not in legs and (2, "no") not in legs  # 1c spread, no edge at the bid
+    assert all(l.maker and l.price < (ask[l.index] if l.side == "yes" else 1 - bid[l.index]) for l in legs.values())
+
+
+def test_maker_bid_fills_only_when_the_ask_comes_down():
+    from types import SimpleNamespace
+
+    from pmbot.backtest.runner import _maker_fill
+    from pmbot.strategy.kelly import Leg
+
+    grid = np.arange(1, 11) * 60.0
+    ev = SimpleNamespace(quote_ts=grid, close_ts=grid[-1] + 600,
+                         asks=np.array([[0.55, 0.55, 0.53, 0.51, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50]]),
+                         bids=np.array([[0.50, 0.50, 0.50, 0.49, 0.48, 0.48, 0.48, 0.48, 0.48, 0.48]]))
+    first = Leg(0, "yes", 0.51, 0.05, 10, maker=True, improved=True)
+    assert _maker_fill(ev, 0, 0, first, 5, 180) == (0.51, grid[3])  # touched at minute 3
+    joined = Leg(0, "yes", 0.51, 0.05, 10, maker=True, improved=False)
+    assert _maker_fill(ev, 0, 0, joined, 5, 180) == (0.51, grid[4])  # behind the queue: needs 0.50
+    assert _maker_fill(ev, 0, 0, Leg(0, "yes", 0.45, 0.05, 10, maker=True, improved=True), 5, 180) is None
+    no = Leg(0, "no", 0.45, 0.05, 10, maker=True, improved=True)  # NO ask = 1 - YES bid, never below 0.50
+    assert _maker_fill(ev, 0, 0, no, 5, 180) is None
+
+
+def test_edge_gate_opens_only_on_a_record():
+    from pmbot.learn import EdgeGate, hour_logloss_diff
+
+    rng = np.random.default_rng(0)
+    g = EdgeGate(min_events=10, window=50, confidence=0.75)
+    for _ in range(9):
+        g.add(-0.01)
+    assert not g.open()  # too few hours, however good
+    g.add(-0.01)
+    assert g.open()
+    noise = EdgeGate(min_events=10, window=50, confidence=0.75)
+    for _ in range(50):
+        noise.add(float(rng.normal(0.002, 0.01)))
+    assert not noise.open()  # slightly worse than the market on average
+    y = np.array([1.0, 0.0])
+    assert hour_logloss_diff([0.9, 0.1], [0.6, 0.4], y) < 0 < hour_logloss_diff([0.6, 0.4], [0.9, 0.1], y)
+
+
+def test_learner_scores_out_of_sample_hours_for_the_gate(tmp_path):
+    from types import SimpleNamespace
+
+    from pmbot.learn import OnlineLearner
+    from pmbot.strategy.signal import Ladder
+
+    learner = OnlineLearner(Config().model, refit_every=3, path=tmp_path / "l.json")
+    lad = Ladder(["A", "B"], np.array([99.0, 101.0]), np.array([0.6, 0.3]), np.array([0.62, 0.32]))
+    dec = SimpleNamespace(ladder=lad, x=np.array([-0.01, 0.01]), s=0.01, p_model=np.array([0.9, 0.1]), p_final=np.array([0.8, 0.2]))
+    learner.record("E1", 0.0, dec, oos=False)  # pool not fit yet: learns from it, doesn't score it
+    learner.record("E2", 3600.0, dec, oos=True)
+    learner.resolve(1e9, lambda ev: {"A": "yes", "B": "no"})
+    assert learner.hist.n_events == 2 and len(learner.gate.diffs) == 1 and learner.gate.diffs[0] < 0
+    learner.save()
+    assert OnlineLearner(Config().model, 3, tmp_path / "l.json").gate.diffs == learner.gate.diffs
+
+
+def test_live_refuses_maker_mode():
+    from pmbot.engine import Engine
+
+    cfg = Config()
+    cfg.strategy.mode = "maker"
+    with pytest.raises(ValueError):
+        Engine(cfg, broker=object())

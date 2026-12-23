@@ -6,9 +6,13 @@ the live engine would:
 - price the ladder with the model, using only spot data up to that minute
 - calibrate with a pool fit only on EARLIER events (walk-forward, no lookahead)
 - size with ladder Kelly under the risk limits
-- fill realistically: the order goes in at the ask we saw; it fills only if the
-  next minute's ask is still at or below that price (one minute of latency)
-- hold to settlement, pay Kalshi's taker fees
+- fill realistically. Taker mode: the order goes in at the ask we saw and fills
+  only if the next minute's ask is still at or below that price (one minute of
+  latency). Maker mode: a resting bid fills only if, before the next decision,
+  the market's ask comes down to it (through it by a cent if we only joined the
+  best bid, since others were ahead of us in the queue)
+- trade only while the edge gate is open (learn.EdgeGate), if it is enabled
+- hold to settlement, pay Kalshi's fees
 """
 
 from __future__ import annotations
@@ -19,7 +23,7 @@ import numpy as np
 
 from ..config import Config
 from ..execution.paper import PaperBroker
-from ..learn import History, refit
+from ..learn import EdgeGate, History, hour_logloss_diff, refit
 from ..models.calibration import Pool, brier, log_loss, reliability
 from ..risk import RiskManager
 from ..strategy.signal import Ladder, Pricer, decide
@@ -40,6 +44,8 @@ class Result:
     halted: list[str]
     n_events: int
     n_decisions: int
+    gate: list[tuple[float, float, bool]] = field(default_factory=list)
+    maker_orders: int = 0
     stats: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
@@ -59,6 +65,9 @@ def run(events: list[EventData], cfg: Config, log=print) -> Result:
     equity = [(events[0].quote_ts[0] - 60 if events else 0.0, b.bankroll)]
     trades: list[dict] = []
     n_dec = 0
+    gate = EdgeGate.from_config(s)
+    gate_log: list[tuple[float, float, bool]] = []  # (ts, P(bot better), open) per event
+    posted = 0  # maker orders placed (one per leg per decision)
 
     for ei, ev in enumerate(events):
         if ei % b.refit_every == 0:
@@ -68,6 +77,9 @@ def run(events: list[EventData], cfg: Config, log=print) -> Result:
 
         ev_samples = {"p_model": [], "p_mkt": [], "x": [], "s": []}
         ev_y = []
+        ev_oos: list[tuple[float, float, float]] = []  # (p_final, p_mkt, y) from an already-fit pool
+        trading = gate.open() or not s.edge_gate
+        gate_log.append((ev.close_ts, gate.prob_better(), trading))
         for k, t in enumerate(ev.quote_ts[:-1]):
             tte = ev.close_ts - t
             if int(t) % (b.step_min * 60) or not risk.tradable_time(tte):
@@ -80,7 +92,7 @@ def run(events: list[EventData], cfg: Config, log=print) -> Result:
             ladder = Ladder(ev.tickers, ev.strikes, ev.bids[:, k], ev.asks[:, k])
             eq = broker.equity()
             risk.update(eq, t)
-            budget = risk.budget(eq, broker.event_cost(ev.event), broker.open_cost())
+            budget = risk.budget(eq, broker.event_cost(ev.event), broker.open_cost()) if trading else 0.0
             dec = decide(pricer, s, ladder, spot, closes, tte, t, eq, budget, min(b.max_fill_contracts, r.max_contracts_per_order))
             if dec is None:
                 continue
@@ -98,10 +110,20 @@ def run(events: list[EventData], cfg: Config, log=print) -> Result:
             ev_samples["x"] += list(dec.x)
             ev_samples["s"] += [dec.s] * len(dec.x)
             ev_y += list(y)
+            if pricer.pool.n > 0:
+                ev_oos += list(zip(dec.p_final, dec.ladder.mid, y))
 
             for leg in dec.legs:
                 i = idx[leg.index]
-                if b.fill_model == "now":
+                fee_rate = None
+                if leg.maker:
+                    posted += 1
+                    fill = _maker_fill(ev, i, k, leg, b.step_min, r.min_tte_sec)
+                    if fill is None:
+                        continue
+                    px, fill_ts = fill
+                    fee_rate = s.maker_fee_rate
+                elif b.fill_model == "now":
                     px, fill_ts = leg.price, t
                 else:
                     nb, na = ev.bids[i, k + 1], ev.asks[i, k + 1]
@@ -109,7 +131,7 @@ def run(events: list[EventData], cfg: Config, log=print) -> Result:
                     if not np.isfinite(nxt) or nxt > leg.price + 1e-9:
                         continue  # price moved away before the order arrived
                     px, fill_ts = round(float(nxt), 4), t + 60  # a limit IOC fills at the better price
-                fills = broker.buy(fill_ts, ev.tickers[i], ev.event, leg.side, leg.count, leg.price, [(px, leg.count)])
+                fills = broker.buy(fill_ts, ev.tickers[i], ev.event, leg.side, leg.count, leg.price, [(px, leg.count)], fee_rate)
                 for f in fills:
                     win = (ev.results[i] == 1.0) == (leg.side == "yes")
                     trades.append(
@@ -118,6 +140,7 @@ def run(events: list[EventData], cfg: Config, log=print) -> Result:
                             "event": ev.event,
                             "ticker": f.ticker,
                             "side": f.side,
+                            "maker": leg.maker,
                             "count": f.count,
                             "price": f.price,
                             "fee": f.fee,
@@ -136,6 +159,8 @@ def run(events: list[EventData], cfg: Config, log=print) -> Result:
         risk.update(broker.equity(), ev.close_ts)
 
         hist.add_event(ev_samples["x"], ev_samples["s"], ev_samples["p_model"], ev_samples["p_mkt"], ev_y)
+        if ev_oos:
+            gate.add(hour_logloss_diff(*zip(*ev_oos)))
         ci = int(np.searchsorted(ev.spot_ts, ev.close_ts, side="right")) - 1
         if ev.settle_value and 0 <= ci < len(ev.spot):
             basis_hist.append(ev.settle_value / ev.spot[ci] - 1.0)
@@ -153,9 +178,30 @@ def run(events: list[EventData], cfg: Config, log=print) -> Result:
         halted=risk.log,
         n_events=len(events),
         n_decisions=n_dec,
+        gate=gate_log,
+        maker_orders=posted,
     )
     res.stats = summarize(res)
     return res
+
+
+def _maker_fill(ev: EventData, i: int, k: int, leg, step_min: int, min_tte: float) -> tuple[float, float] | None:
+    """When (if ever) a resting bid placed at minute k is hit before the next decision.
+
+    Our bid at q is hit once a seller is willing to sell at q, i.e. the market's ask for our
+    side drops to q. If we improved the best bid we are first in line, so a touch is enough;
+    if we only joined it, others were ahead, so the ask has to go a cent through us. Minute
+    quotes miss touches inside a minute, which makes this pessimistic about fill rates, but it
+    keeps the adverse selection: a bid only fills when the price moves against it."""
+    q, need = leg.price, leg.price - (0.0 if leg.improved else 0.01)
+    last = min(k + step_min, len(ev.quote_ts) - 1)
+    for j in range(k + 1, last + 1):
+        if ev.close_ts - ev.quote_ts[j] < min_tte:
+            break
+        a = ev.asks[i, j] if leg.side == "yes" else 1.0 - ev.bids[i, j]
+        if np.isfinite(a) and a <= need + 1e-9:
+            return q, float(ev.quote_ts[j])
+    return None
 
 
 def max_drawdown(values: np.ndarray) -> float:
@@ -180,6 +226,11 @@ def summarize(res: Result) -> dict:
         "fees": float(sum(t["fee"] for t in tr)),
         "staked": float(sum(t["count"] * t["price"] + t["fee"] for t in tr)),
     }
+    if res.gate:
+        st["hours_gate_open"] = int(sum(o for _, _, o in res.gate))
+    if res.maker_orders:
+        st["maker_orders"] = res.maker_orders
+        st["maker_fill_rate"] = len(tr) / res.maker_orders
     if tr:
         st["win_rate"] = float(np.mean([t["won"] for t in tr]))
         st["avg_edge_at_entry"] = float(np.average([t["edge"] for t in tr], weights=[t["count"] for t in tr]))

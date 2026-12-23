@@ -3,6 +3,11 @@
 Every cycle it finds the open events in each series, pulls spot history and the
 order books, runs the same `decide` as the backtester, and sends orders to the
 broker. Finished markets are settled from Kalshi's published results.
+
+In maker mode (paper only) each cycle's bids rest until the next cycle: a bid is
+filled if the book's ask for that side has come down to it by then, and is
+otherwise cancelled and replaced by the new decision's bid. While the edge gate
+is closed the bot keeps pricing and learning but places nothing.
 """
 
 from __future__ import annotations
@@ -19,7 +24,7 @@ from .config import Config
 from .data.kalshi import KalshiPublic, Market
 from .data.spot import ASSETS, Coinbase
 from .execution.paper import PaperBroker
-from .learn import OnlineLearner
+from .learn import EdgeGate, OnlineLearner
 from .risk import RiskManager
 from .strategy.signal import Ladder, Pricer, decide
 
@@ -46,6 +51,9 @@ class Engine:
         else:
             self.broker = PaperBroker(cash=cfg.backtest.bankroll, fee_rate=cfg.strategy.fee_rate)
         self.live = not isinstance(self.broker, PaperBroker)
+        if self.live and cfg.strategy.mode != "taker":
+            raise ValueError("maker mode is backtest/paper only: live orders are immediate-or-cancel")
+        self.resting: dict[str, dict] = {}  # paper maker bids, "ticker:side" -> order
         self.risk = RiskManager(cfg.risk)
         self.pricers = {s: Pricer(cfg.model) for s in cfg.strategy.series}
         for p in self.pricers.values():
@@ -54,7 +62,7 @@ class Engine:
         self.log = log
         self.journal = self.state_path.with_suffix(".decisions.jsonl")
         # keeps learning from every hour it prices, once Kalshi publishes the result
-        self.learner = OnlineLearner(cfg.model, cfg.backtest.refit_every, self.state_path.with_suffix(".learn.json"))
+        self.learner = OnlineLearner(cfg.model, cfg.backtest.refit_every, self.state_path.with_suffix(".learn.json"), EdgeGate.from_config(cfg.strategy))
 
     def settle_finished(self) -> None:
         if self.live or not self.broker.positions:
@@ -79,7 +87,13 @@ class Engine:
         self.risk.update(equity, now)
         if self.risk.halted:
             self.log(f"halted: {self.risk.halted}")
+            self.resting.clear()
             return
+        self._check_resting(now)
+        gate = self.learner.gate
+        trading = gate.open() or not self.cfg.strategy.edge_gate
+        if not trading:
+            self.log(f"edge gate closed ({len(gate.diffs)} scored hours, P(bot beats market) {gate.prob_better():.2f}): pricing only")
         for series in self.cfg.strategy.series:
             product = ASSETS[series]
             spot, age = self.coinbase.spot(product)
@@ -104,15 +118,19 @@ class Engine:
                 )
                 spent = self.broker.event_cost(event) if not self.live else 0.0
                 total = self.broker.open_cost() if not self.live else 0.0
-                budget = self.risk.budget(equity, spent, total)
+                budget = self.risk.budget(equity, spent, total) if trading else 0.0
                 dec = decide(self.pricers[series], self.cfg.strategy, lad, spot, closes, tte, now, equity, budget, self.cfg.risk.max_contracts_per_order)
                 if dec is None:
                     continue
                 self._journal(now, event, spot, tte, dec)
-                self.learner.record(event, ms[0].close_ts, dec)
+                self.learner.record(event, ms[0].close_ts, dec, oos=self.pricers[series].pool.n > 0)
                 for leg in dec.legs:
                     tk = dec.ladder.tickers[leg.index]
-                    if self.live:
+                    if leg.maker:
+                        self.resting[f"{tk}:{leg.side}"] = {"ticker": tk, "event": event, "side": leg.side, "count": leg.count,
+                                                            "price": leg.price, "improved": leg.improved, "close_ts": ms[0].close_ts}
+                        self.log(f"paper bid {tk} {leg.side} x{leg.count} @ {leg.price:.2f}  (p={dec.p_final[leg.index]:.3f}, edge {leg.edge:+.3f})")
+                    elif self.live:
                         r = self.broker.buy(tk, leg.side, leg.count, leg.price)
                         self.log(f"LIVE order {tk} {leg.side} x{leg.count} @ <= {leg.price:.2f}: {r.get('order', {}).get('status')}")
                     else:
@@ -122,6 +140,17 @@ class Engine:
         if not self.live:
             self.broker.save(self.state_path)
         self.learner.save()
+
+    def _check_resting(self, now: float) -> None:
+        """Fill the paper bids the market has come down to since last cycle; cancel the rest."""
+        orders, self.resting = self.resting, {}
+        for o in orders.values():
+            if o["close_ts"] - now < self.cfg.risk.min_tte_sec:
+                continue
+            ask = self.kalshi.orderbook(o["ticker"]).best_ask(o["side"])
+            if ask <= o["price"] - (0.0 if o["improved"] else 0.01) + 1e-9:
+                for f in self.broker.buy(now, o["ticker"], o["event"], o["side"], o["count"], o["price"], [(o["price"], o["count"])], self.cfg.strategy.maker_fee_rate):
+                    self.log(f"paper bid filled {f.ticker} {f.side} x{f.count} @ {f.price:.2f} fee {f.fee:.2f}")
 
     def _results(self, event: str) -> dict[str, str]:
         return {m.ticker: m.result for m in self.kalshi.markets(event=event) if m.result in ("yes", "no")}

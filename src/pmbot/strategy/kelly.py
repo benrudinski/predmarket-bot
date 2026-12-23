@@ -31,6 +31,8 @@ class Leg:
     price: float  # ask paid per contract
     edge: float  # expected profit per contract after fees
     count: int = 0
+    maker: bool = False  # a resting bid (price = our bid) rather than a take at the ask
+    improved: bool = False  # the bid is a cent above the best bid, so it is first in the queue
 
 
 def candidate_legs(p_above: np.ndarray, yes_ask: np.ndarray, no_ask: np.ndarray, fee_rate: float, min_edge: float, min_price: float = 0.03, max_price: float = 0.97) -> list[Leg]:
@@ -42,6 +44,24 @@ def candidate_legs(p_above: np.ndarray, yes_ask: np.ndarray, no_ask: np.ndarray,
             e = pw - price - fee_per_contract(price, fee_rate)
             if e >= min_edge:
                 legs.append(Leg(i, side, float(price), float(e)))
+    return legs
+
+
+def maker_legs(p_above: np.ndarray, yes_bid: np.ndarray, yes_ask: np.ndarray, fee_rate: float, min_edge: float, min_price: float = 0.03, max_price: float = 0.97) -> list[Leg]:
+    """Resting bids worth posting: one per strike and side, a cent above the best bid when the
+    spread leaves room (so we are first in line), otherwise joining it. A bid below the best
+    bid would rarely fill, so it is not considered. Edge is measured at our own price."""
+    legs = []
+    for i, p in enumerate(p_above):
+        b, a = float(yes_bid[i]), float(yes_ask[i])
+        for side, bid, ask, pw in (("yes", b, a, p), ("no", 1.0 - a, 1.0 - b, 1.0 - p)):
+            improve = ask - bid >= 0.02 - 1e-9
+            q = round(bid + 0.01, 2) if improve else round(bid, 2)
+            if not (min_price <= q <= max_price) or q >= ask - 1e-9:
+                continue
+            e = pw - q - fee_per_contract(q, fee_rate)
+            if e >= min_edge:
+                legs.append(Leg(i, side, q, float(e), maker=True, improved=improve))
     return legs
 
 
@@ -91,5 +111,5 @@ def ladder_kelly(
     for lg, yi, c in zip(legs, y, cost):
         cnt = int(np.floor(yi * bankroll / c))
         if cnt > 0:
-            out.append(Leg(lg.index, lg.side, lg.price, lg.edge, cnt))
+            out.append(Leg(lg.index, lg.side, lg.price, lg.edge, cnt, lg.maker, lg.improved))
     return out

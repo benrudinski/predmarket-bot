@@ -40,6 +40,18 @@ class StrategyConfig:
     max_spread: float = 0.08  # skip markets wider than this
     min_price: float = 0.10  # skip longshots: their value hinges on tail shape, and a miss loses the whole stake
     max_price: float = 0.90
+    # "taker": cross the spread with immediate-or-cancel orders (pays the 7% fee and the spread).
+    # "maker": rest a limit bid inside the spread and wait to be hit (pays the smaller maker fee,
+    # earns the spread, but only fills when the price comes to it). See README.
+    mode: str = "taker"
+    maker_fee_rate: float = 0.0175
+    maker_min_edge: float = 0.02  # expected profit per contract at our own bid, after the maker fee
+    # Edge gate: don't risk money until the pooled probability has beaten the market's on
+    # hours it had not been fit on. Measured per hour, so correlated strikes count once.
+    edge_gate: bool = True
+    gate_min_events: int = 24  # out-of-sample hours needed before the gate can open
+    gate_window_events: int = 96  # judge on the most recent hours only
+    gate_confidence: float = 0.90  # P(pool beats market) needed to open, from a t-test across hours (0.75 opened on noise in testing)
 
 
 @dataclass

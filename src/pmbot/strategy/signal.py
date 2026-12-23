@@ -14,7 +14,7 @@ from ..models.calibration import Pool, monotone_decreasing
 from ..models.pricing import effective_steps, prob_above
 from ..models.tails import TailFit
 from ..models.vol import Garch11T, blended_sigma, fit_t_df, horizon_df, log_returns
-from .kelly import Leg, candidate_legs, ladder_kelly
+from .kelly import Leg, candidate_legs, ladder_kelly, maker_legs
 
 
 @dataclass
@@ -135,6 +135,13 @@ def decide(
     lad = ladder.select(sorted(keep, key=lambda i: ladder.strikes[i]))
     p_model, sigma, df, x, sc = pricer.probs(spot, lad.strikes, seconds_to_close, closes, now)
     p_final = pricer.final(p_model, lad.mid)
-    legs = candidate_legs(p_final, lad.yes_ask, lad.no_ask, scfg.fee_rate, scfg.min_edge, scfg.min_price, scfg.max_price)
-    sized = ladder_kelly(p_final, legs, equity, budget, scfg.kelly_frac, scfg.fee_rate, max_count) if legs and budget > 0 else []
+    if scfg.mode == "maker":
+        rate = scfg.maker_fee_rate
+        legs = maker_legs(p_final, lad.yes_bid, lad.yes_ask, rate, scfg.maker_min_edge, scfg.min_price, scfg.max_price)
+    elif scfg.mode == "taker":
+        rate = scfg.fee_rate
+        legs = candidate_legs(p_final, lad.yes_ask, lad.no_ask, rate, scfg.min_edge, scfg.min_price, scfg.max_price)
+    else:
+        raise ValueError(f"strategy.mode must be 'taker' or 'maker', not {scfg.mode!r}")
+    sized = ladder_kelly(p_final, legs, equity, budget, scfg.kelly_frac, rate, max_count) if legs and budget > 0 else []
     return Decision(lad, p_model, p_final, sized, sigma, df, x, sc)
